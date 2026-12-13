@@ -350,7 +350,7 @@
       } catch (_) {}
     }, true);
 
-    // Channels array is loaded dynamically from channels5_2.json
+    // Channels array is loaded dynamically from channels5.json
     let movies = [];
 
     const playbackModal = document.getElementById('playbackModal');
@@ -368,7 +368,6 @@
     let currentHls = null;
     let currentFiltered = [];
     let currentIndex = null;
-    let activeCategory = 'all';
 
     function isMP4(url) { return /\.mp4($|\?)/i.test((url||'')); }
     function isMpd(url) { return /\.mpd(?:$|[?#])/i.test((url||'')); }
@@ -414,46 +413,20 @@
       return cat || 'entertainment';
     }
 
-    function isValidKeyValue(val) {
-      if (typeof val !== 'string') return false;
-      const trimmed = val.trim();
-      return trimmed !== '' && trimmed.toLowerCase() !== 'null' && trimmed.toLowerCase() !== 'undefined';
-    }
-
     function normalizeChannel(item) {
-      const title = (item.title || item.name || 'Untitled Channel').trim();
-      const rawImage = (item.image || item.logo || '').trim();
-      const image = rawImage || 'https://placehold.co/400x225/1e293b/ffcc00?text=Live+TV';
+      const title = item.title || item.name || 'Untitled Channel';
+      const image = item.image || item.logo || 'https://placehold.co/400x225/1e293b/ffcc00?text=Live+TV';
       const video = item.video || item.url || '';
       const category = normalizeCategory(item.category, title);
 
-      // Build ClearKey DRM map supporting:
-      // 1) channels5_2.json "keys": ["kid1:key1", "kid2:key2", ...]
-      // 2) Legacy standalone "keyId" & "key" strings (ignoring "null")
-      // 3) Object video.key ("kid:key")
-      const clearKeysMap = {};
-
-      if (Array.isArray(item.keys)) {
-        item.keys.forEach(pair => {
-          if (typeof pair === 'string' && pair.includes(':')) {
-            const [kid, key] = pair.split(':');
-            if (isValidKeyValue(kid) && isValidKeyValue(key)) {
-              clearKeysMap[kid.trim()] = key.trim();
-            }
-          }
-        });
-      }
-
-      if (isValidKeyValue(item.keyId) && isValidKeyValue(item.key)) {
-        clearKeysMap[item.keyId.trim()] = item.key.trim();
-      } else if (typeof video === 'object' && video && typeof video.key === 'string' && video.key.includes(':')) {
+      // Build ClearKey DRM map if keyId & key are provided in channels5.json
+      let clearKeys = null;
+      if (item.keyId && item.key) {
+        clearKeys = { [item.keyId.trim()]: item.key.trim() };
+      } else if (typeof video === 'object' && video && video.key) {
         const [kid, key] = video.key.split(':');
-        if (isValidKeyValue(kid) && isValidKeyValue(key)) {
-          clearKeysMap[kid.trim()] = key.trim();
-        }
+        if (kid && key) clearKeys = { [kid.trim()]: key.trim() };
       }
-
-      const clearKeys = Object.keys(clearKeysMap).length > 0 ? clearKeysMap : null;
 
       return {
         ...item,
@@ -530,7 +503,7 @@
         }
       }, 100);
 
-      // DASH / MPD with ClearKey DRM setup (supports multi-key arrays & legacy keyId/key)
+      // DASH / MPD with ClearKey DRM setup (supports channels5.json url + keyId + key)
       if ((typeof movie.video === 'object' && movie.video.mpd) || isMpd(src)) {
         const mpdUrl = (typeof movie.video === 'object' && movie.video.mpd) ? movie.video.mpd : src;
         const v = document.getElementById(modalVideoId);
@@ -753,25 +726,15 @@
       });
     }
 
-    function applyFilters() {
-      const searchTerm = document.getElementById('searchBar').value.trim().toLowerCase();
-      const filtered = movies.filter(movie => {
-        const matchesCategory = activeCategory === 'all' || movie.category === activeCategory;
-        const matchesSearch = !searchTerm || movie.title.toLowerCase().includes(searchTerm);
-        return matchesCategory && matchesSearch;
-      });
-      renderMovies(filtered);
-    }
-
-    // Async Fetch function to download channels dynamic list from channels5_2.json
+    // Async Fetch function to download channels dynamic list from channels5.json repository location
     async function loadChannelsData() {
       try {
-        const response = await fetch('channels5_2.json');
+        const response = await fetch('channels5.json');
         if (!response.ok) throw new Error('Network error attempting to pull channels list structure.');
         const rawData = await response.json();
         const list = Array.isArray(rawData) ? rawData : (rawData.channels || []);
         movies = list.map(normalizeChannel);
-        applyFilters();
+        renderMovies(movies);
       } catch (err) {
         console.error("Failed to load channel data source configuration array accurately:", err);
         container.innerHTML = `<div class="col-span-full text-center py-8 text-red-400 font-medium">Failed to load channels. Please refresh or check file configuration settings.</div>`;
@@ -797,14 +760,17 @@
       }
     });
 
-    document.getElementById('searchBar').addEventListener('input', applyFilters);
+    document.getElementById('searchBar').addEventListener('input', function() {
+      const searchTerm = this.value.toLowerCase();
+      renderMovies(movies.filter(movie => movie.title.toLowerCase().includes(searchTerm)));
+    });
 
     document.querySelectorAll('.category-tab').forEach(tab => {
       tab.addEventListener('click', function() {
         document.querySelectorAll('.category-tab').forEach(t => t.classList.remove('active'));
         this.classList.add('active');
-        activeCategory = this.dataset.category;
-        applyFilters();
+        const category = this.dataset.category;
+        renderMovies(category === 'all' ? movies : movies.filter(movie => movie.category === category));
       });
     });
   </script>
@@ -1397,4 +1363,3 @@ img {
 
 </body>
 </html>
-```[cite: 4, 5]
