@@ -258,6 +258,7 @@
       background-color: black;
     }
   </style>
+<script src="/assets/js/ga4-domain-tracking.js" defer></script>
 </head>
 
 <body>
@@ -267,7 +268,7 @@
         <img src="https://static.readdy.ai/image/0ece273271e400e488b9947cb1e99e9a/a79b6f32c71c4ee2094ead0eb9c84c9b.png" alt="Logo" class="h-8 sm:h-10 md:h-12 drop-shadow-lg"/>
       </a>
       <h1 class="text-2xl sm:text-3xl font-bold text-yellow-400 tracking-wide flex items-center gap-2">
-        <span>📡</span> Live TV Channels
+        <span>📡</span> Live TV
       </h1>
     </header>
 
@@ -334,7 +335,22 @@
   </div>
 
   <script>
-    // Channels array is completely extracted to channels.json to hide your source URLs
+    // Track distinct ad-network hosts that fail. A single failed ad server can
+    // be a temporary network/server issue, not proof that an ad blocker is active.
+    window.__ultronBlockedAdHosts = new Set();
+    window.addEventListener("error", function (event) {
+      const failed = event.target;
+      if (!failed || failed.tagName !== "SCRIPT" || !failed.src) return;
+      try {
+        const host = new URL(failed.src, window.location.href).hostname.toLowerCase();
+        const adHosts = ["bendspecimen.com", "bancadeltempoidea.org", "capitalhospitals.org", "czernik.org", "aarems.org", "fungatewhalers.com", "claspedstabber.com"];
+        if (adHosts.some(domain => host === domain || host.endsWith("." + domain))) {
+          window.__ultronBlockedAdHosts.add(host);
+        }
+      } catch (_) {}
+    }, true);
+
+    // Channels array is loaded dynamically from channels5.json
     let movies = [];
 
     const playbackModal = document.getElementById('playbackModal');
@@ -354,13 +370,72 @@
     let currentIndex = null;
 
     function isMP4(url) { return /\.mp4($|\?)/i.test((url||'')); }
+    function isMpd(url) { return /\.mpd(?:$|[?#])/i.test((url||'')); }
     function isHls(url) {
       if (!url) return false;
       return url.includes('.m3u8') || url.includes('index-') || /index.*\.txt/i.test(url) || url.includes('manifest') || url.includes('master');
     }
+    // Treat provider pages as embeds automatically. Direct media manifests/files
+    // continue through the native HLS/DASH/video paths, so new embed hosts need
+    // no per-domain allowlist entry in the website or Android player.
+    function isDirectMediaUrl(url) {
+      if (!url) return false;
+      if (isHls(url) || isMpd(url)) return true;
+      try {
+        const path = new URL(url, window.location.href).pathname;
+        return /\.(?:mp4|m4v|webm|mov|mkv|ts|m4s|mp3|m4a|aac)$/i.test(path);
+      } catch (_) { return false; }
+    }
+    function isEmbedPage(url) {
+      return /^https?:\/\//i.test(url || '') && !isYouTube(url) && !isDirectMediaUrl(url);
+    }
     function isYouTube(url) {
       if (!url) return false;
-      return url.includes('youtube.com') || url.includes('youtu.be') || url.includes('youtube-nocookie.com') || url.includes('/embed/');
+      try {
+        const host = new URL(url, window.location.href).hostname.toLowerCase();
+        return host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com') ||
+          host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com');
+      } catch (_) { return false; }
+    }
+
+    function normalizeCategory(rawCategory, title) {
+      const cat = (rawCategory || '').trim().toLowerCase();
+      const name = (title || '').trim().toLowerCase();
+      if (cat === 'movies' || cat === 'movie') return 'movie';
+      if (cat === 'kids' || cat === 'kid') return 'kid';
+      if (cat === 'sports' || cat === 'sport') {
+        if (name.includes('cricket')) return 'cricket';
+        if (name.includes('football')) return 'football';
+        return 'sports';
+      }
+      if (cat === 'infotainment' || cat === 'knowledge' || cat === 'lifestyle') return 'education';
+      if (cat === 'devotional' || cat === 'regional') return 'entertainment';
+      return cat || 'entertainment';
+    }
+
+    function normalizeChannel(item) {
+      const title = item.title || item.name || 'Untitled Channel';
+      const image = item.image || item.logo || 'https://placehold.co/400x225/1e293b/ffcc00?text=Live+TV';
+      const video = item.video || item.url || '';
+      const category = normalizeCategory(item.category, title);
+
+      // Build ClearKey DRM map if keyId & key are provided in channels5.json
+      let clearKeys = null;
+      if (item.keyId && item.key) {
+        clearKeys = { [item.keyId.trim()]: item.key.trim() };
+      } else if (typeof video === 'object' && video && video.key) {
+        const [kid, key] = video.key.split(':');
+        if (kid && key) clearKeys = { [kid.trim()]: key.trim() };
+      }
+
+      return {
+        ...item,
+        title,
+        image,
+        video,
+        category,
+        clearKeys
+      };
     }
 
     function resetPlayerContainer() {
@@ -376,8 +451,7 @@
     }
 
     function triggerExternalFallback(movie, src) {
-      console.log("Stream failed or unplayable in modal. Triggering external page fallback redirection.");
-      window.location.href = `player.html?title=${encodeURIComponent(movie.title||'')}&video=${encodeURIComponent(src||'')}`;
+      console.log("Playback failed. Staying in modal player.");
     }
 
     function showModal() {
@@ -390,6 +464,17 @@
     }
 
     async function openPlayer(list, index) {
+      // Gate playback without changing the page URL or reloading on channel click.
+      // The Check Again button performs the fresh reload after Shields are changed.
+      if (!window.__ultronAdblockVerified) {
+        if (typeof window.__ultronDetectAdBlocker === "function" && window.__ultronDetectAdBlocker()) {
+          window.__ultronPendingChannel = [list, index];
+          window.__ultronShowAdblockMessage();
+          return;
+        }
+
+        window.__ultronAdblockVerified = true;
+      }
       if (!Array.isArray(list) || list.length === 0 || index == null || index < 0 || index >= list.length) return;
       
       currentFiltered = list;
@@ -403,7 +488,9 @@
       resetPlayerContainer();
       showModal();
 
-      let src = (typeof movie.video === 'object' && movie.video !== null) ? (movie.video.high || Object.values(movie.video)[0]) : movie.video;
+      let src = (typeof movie.video === 'object' && movie.video !== null)
+        ? (movie.video.mpd || movie.video.high || Object.values(movie.video)[0])
+        : movie.video;
       if (!src) return;
 
       const lc = src.toLowerCase();
@@ -416,31 +503,55 @@
         }
       }, 100);
 
-      // DASH / MPD Key setup
-      if (typeof movie.video === 'object' && movie.video.mpd) {
+      // DASH / MPD with ClearKey DRM setup (supports channels5.json url + keyId + key)
+      if ((typeof movie.video === 'object' && movie.video.mpd) || isMpd(src)) {
+        const mpdUrl = (typeof movie.video === 'object' && movie.video.mpd) ? movie.video.mpd : src;
         const v = document.getElementById(modalVideoId);
         try {
-          window.shakaPlayer = new shaka.Player(v);
-          window.shakaPlayer.addEventListener('error', () => triggerExternalFallback(movie, src));
-          if (movie.video.key) {
-            const [kid, key] = movie.video.key.split(':');
-            window.shakaPlayer.configure({ drm: { clearKeys: { [kid]: key } } });
+          if (window.shaka && shaka.polyfill) {
+            shaka.polyfill.installAll();
           }
-          await window.shakaPlayer.load(movie.video.mpd);
+          window.shakaPlayer = new shaka.Player(v);
+          window.shakaPlayer.addEventListener('error', () => triggerExternalFallback(movie, mpdUrl));
+
+          if (movie.clearKeys) {
+            window.shakaPlayer.configure({
+              drm: {
+                clearKeys: movie.clearKeys
+              }
+            });
+          }
+
+          if (movie.cookie) {
+            window.shakaPlayer.getNetworkingEngine().registerRequestFilter((type, request) => {
+              request.headers['Cookie'] = movie.cookie;
+            });
+          }
+
+          await window.shakaPlayer.load(mpdUrl);
           v.play().catch(()=>{});
           playPauseBtn.innerHTML = '<i class="fas fa-pause"></i><span>Pause</span>';
           return;
         } catch (e) { 
-          triggerExternalFallback(movie, src);
+          triggerExternalFallback(movie, mpdUrl);
           return;
         }
       }
 
-      // Live TV web frame links handler logic block
-      if (lc.includes('waptv.wapka.xyz') || lc.includes('tv4wab.pages.dev') || lc.includes('24spn-webhost8.blogspot.com') ||
-          lc.includes('livesportz.cfd') || lc.includes('tvwap.pages.dev') || lc.includes('live4wab.pages.dev') ||
-          lc.includes('joplay.lrl45.workers.dev') || lc.includes('jiogo.pages.dev') || lc.includes('streamtape.com') || 
-          lc.includes('dood') || lc.includes('vidcdn') || lc.includes('ok.ru') || lc.includes('mega.nz')) {
+      // Preserve the established provider exceptions for legacy live-channel URLs.
+      const legacyEmbedProvider =
+        lc.includes('waptv.wapka.xyz') || lc.includes('tv4wab.pages.dev') ||
+        lc.includes('tv4wav2.pages.dev') || lc.includes('tv4wav1.pages.dev') ||
+        lc.includes('pijirege.st') || lc.includes('rigiy.st') ||
+        lc.includes('trend48.st') || lc.includes('24spn-webhost8.blogspot.com') ||
+        lc.includes('livesportz.cfd') || lc.includes('tvwap.pages.dev') ||
+        lc.includes('sonucdn-v3.pages.dev') || lc.includes('live4wab.pages.dev') ||
+        lc.includes('joplay.lrl45.workers.dev') || lc.includes('jiogo.pages.dev') ||
+        lc.includes('tvgotk.wapka.site') || lc.includes('dood') ||
+        lc.includes('vidcdn') || lc.includes('ok.ru') ||
+        lc.includes('livecricketsl.cc.nf') || lc.includes('bl.rutube.ru/livestream');
+
+      if (legacyEmbedProvider || isEmbedPage(src)) {
         playerWrapper.innerHTML = `<iframe src="${src}" width="100%" height="100%" frameborder="0" allowfullscreen allow="autoplay; encrypted-media" style="background:#000"></iframe>`;
         playPauseBtn.innerHTML = '<i class="fas fa-pause"></i><span>Pause</span>';
         return;
@@ -462,7 +573,7 @@
       if (isHls(src)) {
         const v = document.getElementById(modalVideoId);
         if (window.Hls && Hls.isSupported()) {
-          currentHls = new Hls({
+          const hlsConfig = {
             maxBufferLength: 30,             // Maximizes local timeline segment downloads
             maxMaxBufferLength: 60,          // Prevents memory loops while keeping stream solid
             liveSyncDurationCount: 3,        // Targets ideal safe distance from target edge 
@@ -471,7 +582,15 @@
             lowLatencyMode: true,            // Processes chunked transfer streams instantly
             abrEwmaDefaultEstimate: 5000000, // Starts off requesting high-grade stream variants
             backBufferLength: 30             // Retains past segments safely for short backward checks
-          });
+          };
+
+          if (movie.cookie) {
+            hlsConfig.xhrSetup = function (xhr) {
+              try { xhr.setRequestHeader('Cookie', movie.cookie); } catch (_) {}
+            };
+          }
+
+          currentHls = new Hls(hlsConfig);
           currentHls.loadSource(src);
           currentHls.attachMedia(v);
           
@@ -495,8 +614,19 @@
           });
 
           currentHls.on(Hls.Events.MANIFEST_PARSED, () => {
-            v.play().catch(()=>{});
+            currentHls.startLoad(-1);
+
+            v.play().catch(() => {
+              console.log("Waiting for playback permission");
+            });
+
             playPauseBtn.innerHTML = '<i class="fas fa-pause"></i><span>Pause</span>';
+          });
+
+          currentHls.on(Hls.Events.FRAG_BUFFERED, () => {
+            if (v.paused) {
+              v.play().catch(() => {});
+            }
           });
         } else if (v.canPlayType('application/vnd.apple.mpegurl')) {
           v.src = src;
@@ -556,6 +686,7 @@
 
     function closeModalHandler() {
       if (currentHls) { currentHls.destroy(); currentHls = null; }
+      if (window.shakaPlayer) { try { window.shakaPlayer.destroy(); } catch(e) {} window.shakaPlayer = null; }
       const v = document.getElementById(modalVideoId);
       if (v) { v.pause(); v.removeAttribute('src'); v.load(); }
       resetPlayerContainer();
@@ -581,7 +712,7 @@
         div.className = `movie-card animate-fade-in ${delayClass} rounded-xl overflow-hidden bg-gray-800/80 border border-gray-700/50 hover:border-yellow-400/60 cursor-pointer relative group`;
         div.innerHTML = `
           <div class="relative overflow-hidden">
-            <img src="${movie.image}" alt="${movie.title}" class="w-full movie-poster" loading="lazy">
+            <img src="${movie.image}" alt="${movie.title}" onerror="this.onerror=null;this.src='https://placehold.co/400x225/1e293b/ffcc00?text=Live+TV';" class="w-full movie-poster" loading="lazy">
             <div class="absolute inset-0 bg-gradient-to-t from-gray-950 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex items-center justify-center">
               <span class="bg-yellow-400 text-gray-900 rounded-full p-3 transform scale-90 group-hover:scale-100 transition-all shadow-lg"><i class="fas fa-play"></i></span>
             </div>
@@ -595,12 +726,14 @@
       });
     }
 
-    // Async Fetch function to download channels dynamic list from channels.json repository location
+    // Async Fetch function to download channels dynamic list from channels5.json repository location
     async function loadChannelsData() {
       try {
-        const response = await fetch('channels.json');
+        const response = await fetch('channels5.json');
         if (!response.ok) throw new Error('Network error attempting to pull channels list structure.');
-        movies = await response.json();
+        const rawData = await response.json();
+        const list = Array.isArray(rawData) ? rawData : (rawData.channels || []);
+        movies = list.map(normalizeChannel);
         renderMovies(movies);
       } catch (err) {
         console.error("Failed to load channel data source configuration array accurately:", err);
@@ -608,8 +741,24 @@
       }
     }
 
-    // Initial lifecycle trigger execution load
-    loadChannelsData();
+    // Restore a channel selected before the anti-adblock refresh without changing
+    // the URL. Keep support for legitimate direct channel links from universal search.
+    loadChannelsData().then(() => {
+      let pendingChannelTitle = null;
+      try {
+        pendingChannelTitle = sessionStorage.getItem("ultronPendingChannelTitle");
+        if (pendingChannelTitle) sessionStorage.removeItem("ultronPendingChannelTitle");
+      } catch (_) {}
+
+      const requestedChannel = new URLSearchParams(window.location.search).get('channel');
+      const channelToOpen = pendingChannelTitle || requestedChannel;
+
+      if (channelToOpen) {
+        const target = channelToOpen.trim().toLocaleLowerCase();
+        const index = movies.findIndex(channel => (channel.title || '').trim().toLocaleLowerCase() === target);
+        if (index >= 0) openPlayer(movies, index);
+      }
+    });
 
     document.getElementById('searchBar').addEventListener('input', function() {
       const searchTerm = this.value.toLowerCase();
@@ -625,9 +774,10 @@
       });
     });
   </script>
-  <!-- ========================================================= -->
+  
+<!-- ========================================================= -->
 <!-- COMPLETE ADSTERRA ADS BLOCK -->
-<!-- FOR ultron3000.infinityfree.me & cloudtv.store -->
+<!-- FOR ultron3000.infinityfree.me, cloudtv.store, cloudtv.free.je & cloudtv.site.je -->
 <!-- COPY & PASTE BEFORE </body> -->
 <!-- ========================================================= -->
 
@@ -636,84 +786,348 @@
 <!-- ===================== -->
 
 <!-- POPUNDER -->
-<script type="text/javascript" src="https://bendspecimen.com/11/07/52/110752a01a9d540163da6fbfb98926f4.js"></script>
+<script src="https://bendspecimen.com/56/61/c1/5661c15aebfd7d940105d7c42e76b1cc.js"></script>
 
 <!-- SOCIAL BAR -->
-<script type="text/javascript" src="https://bendspecimen.com/7f/ed/7f/7fed7f6cd54e4aaf8bcebbf9e31d8fc3.js"></script>
+<script data-cfasync="false" src="https://bancadeltempoidea.org/14/565e44d5eee19958a58343407baab82d"></script>
 
-<!-- 160x600 BANNER -->
-<div style="text-align:center; margin:20px 0;">
-  <script type="text/javascript">
-    atOptions = {
-      'key' : '32e2eca4a8cbe495b6e046fac6e1e00b',
-      'format' : 'iframe',
-      'height' : 600,
-      'width' : 160,
-      'params' : {}
-    };
-  </script>
-  <script type="text/javascript" src="https://bendspecimen.com/32e2eca4a8cbe495b6e046fac6e1e00b/invoke.js"></script>
-</div>
 
 <!-- 728x90 BANNER -->
-<div style="text-align:center; margin:20px 0;">
-  <script type="text/javascript">
-    atOptions = {
-      'key' : '5a4dc7c6c5524517e3d815b39b121f28',
-      'format' : 'iframe',
-      'height' : 90,
-      'width' : 728,
-      'params' : {}
-    };
-  </script>
-  <script type="text/javascript" src="https://bendspecimen.com/5a4dc7c6c5524517e3d815b39b121f28/invoke.js"></script>
-</div>
+<script>
+  atOptions = {
+    'key' : '5a4dc7c6c5524517e3d815b39b121f28',
+    'format' : 'iframe',
+    'height' : 90,
+    'width' : 728,
+    'params' : {}
+  };
+</script>
+<script src="https://bancadeltempoidea.org/22/5a4dc7c6c5524517e3d815b39b121f28"></script>
 
+<!-- NATIVE BANNER -->
+<script async="async" data-cfasync="false" src="https://bancadeltempoidea.org/21/f597ce652736e3bafb711648bd385bc8"></script>
+<div id="container-f597ce652736e3bafb711648bd385bc8"></div>
 
 <!-- ===================== -->
 <!-- cloudtv.store -->
 <!-- ===================== -->
 
 <!-- POPUNDER -->
-<script type="text/javascript" src="https://bendspecimen.com/56/61/c1/5661c15aebfd7d940105d7c42e76b1cc.js"></script>
+<script data-cfasync="false" src="https://capitalhospitals.org/1/110752a01a9d540163da6fbfb98926f4"></script>
 
 <!-- SOCIAL BAR -->
-<script type="text/javascript" src="https://bendspecimen.com/56/5e/44/565e44d5eee19958a58343407baab82d.js"></script>
+<script data-cfasync="false" src="https://czernik.org/14/7fed7f6cd54e4aaf8bcebbf9e31d8fc3"></script>
 
 <!-- 160x600 BANNER -->
-<div style="text-align:center; margin:20px 0;">
-  <script type="text/javascript">
-    atOptions = {
-      'key' : '32e2eca4a8cbe495b6e046fac6e1e00b',
-      'format' : 'iframe',
-      'height' : 600,
-      'width' : 160,
-      'params' : {}
-    };
-  </script>
-  <script type="text/javascript" src="https://bendspecimen.com/32e2eca4a8cbe495b6e046fac6e1e00b/invoke.js"></script>
-</div>
+<script>
+  atOptions = {
+    'key' : '32e2eca4a8cbe495b6e046fac6e1e00b',
+    'format' : 'iframe',
+    'height' : 600,
+    'width' : 160,
+    'params' : {}
+  };
+</script>
+<script src="https://czernik.org/22/32e2eca4a8cbe495b6e046fac6e1e00b"></script>
+
+<!-- NATIVE BANNER -->
+<script async="async" data-cfasync="false" src="https://czernik.org/21/71ffc1cc58abe6b59241de4cd0b8d267"></script>
+<div id="container-71ffc1cc58abe6b59241de4cd0b8d267"></div>
+
+
+<!-- ===================== -->
+<!-- cloudtv.site.je -->
+<!-- ===================== -->
+
+<!-- POPUNDER -->
+<script data-cfasync="false" src="https://aarems.org/1/b860f80f711dcec864b5c9ced969d0cb"></script>
+
+<!-- SOCIAL BAR -->
+<script data-cfasync="false" src="https://bancadeltempoidea.org/14/511bbe5e30110cdc1df906986d26abef"></script>
+
+<!-- NATIVE BANNER -->
+<script async="async" data-cfasync="false" src="https://bancadeltempoidea.org/21/ee55f774c6b8eed6b4287f9ed923638"></script>
+<div id="container-ee55f774c6b8eed6b4287f9ed923638"></div>
 
 <!-- 728x90 BANNER -->
+<script>
+  atOptions = {
+    'key' : '44f6fc8fc8db36beacbc97b0453593a3',
+    'format' : 'iframe',
+    'height' : 90,
+    'width' : 728,
+    'params' : {}
+  };
+</script>
+<script src="https://bancadeltempoidea.org/22/44f6fc8fc8db36beacbc97b0453593a3"></script>
+
+<!-- SMART LINK -->
+<!-- https://directyp.org/4/b4e26d6e3cb4df0655e816b8991eeae3 -->
+
+<!-- ===================== -->
+<!-- cloudtv.free.je -->
+<!-- ===================== -->
+
+<!-- POPUNDER -->
+<script data-cfasync="false" src="https://aarems.org/1/f4119690b9b81a8203a78b7227d27ae3"></script>
+
+<!-- SOCIAL BAR -->
+<script data-cfasync="false" src="https://bancadeltempoidea.org/14/71e6dde572b4578a13305bb9da33a604"></script>
+
+<!-- NATIVE BANNER -->
 <div style="text-align:center; margin:20px 0;">
-  <script type="text/javascript">
-    atOptions = {
-      'key' : '5a4dc7c6c5524517e3d815b39b121f28',
-      'format' : 'iframe',
-      'height' : 90,
-      'width' : 728,
-      'params' : {}
-    };
-  </script>
-  <script type="text/javascript" src="https://bendspecimen.com/5a4dc7c6c5524517e3d815b39b121f28/invoke.js"></script>
+<script async="async" data-cfasync="false" src="https://bancadeltempoidea.org/21/16b6f5baac2813accec4e3af6c329594"></script>
+<div id="container-16b6f5baac2813accec4e3af6c329594"></div>
 </div>
 
+
 <!-- ========================================================= -->
-<!-- END OF COMPLETE ADSTERRA ADS BLOCK -->
+<!-- PROFITON ADS -->
+<!-- ========================================================= -->
+
+<!-- SHUFFLE BOX -->
+<script data-cfasync="false" async type="text/javascript" src="//hv.fungatewhalers.com/sJAYTL8HUl2ixGk2/163073"></script>
+
+<!-- SMART LINK -->
+<!-- https://xj.leavycranes.com/iW6MVPvKd5h/163072 -->
+
+<!-- POP UNDER -->
+<script data-cfasync="false" async type="text/javascript" src="//yq.claspedstabber.com/rnZ7tyEOhFs/163066"></script>
+
+
+<!-- ========================================================= -->
+<!-- END OF COMPLETE ADSTERRA + PROFITON ADS BLOCK -->
 <!-- ========================================================= -->
 
 
+<!-- ========================================================= -->
+<!-- ULTRON ANTI-ADBLOCK ACCESS PROTECTION -->
+<!-- Detects blocked advertising elements before channel playback -->
+<!-- ========================================================= -->
 
+<style>
+#ultronAdblockOverlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9999999;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(2, 6, 23, 0.96);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+}
+
+#ultronAdblockOverlay.active {
+    display: flex;
+}
+
+.ultron-adblock-card {
+    width: 100%;
+    max-width: 440px;
+    padding: 30px 24px;
+    text-align: center;
+    border: 1px solid rgba(255, 204, 0, 0.35);
+    border-radius: 22px;
+    background: linear-gradient(145deg, #172033, #080e1c);
+    box-shadow: 0 25px 80px rgba(0,0,0,.65);
+    color: #fff;
+    animation: ultronAdblockAppear .3s ease;
+}
+
+@keyframes ultronAdblockAppear {
+    from {
+        opacity: 0;
+        transform: translateY(18px) scale(.97);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+    }
+}
+
+.ultron-adblock-icon {
+    width: 75px;
+    height: 75px;
+    margin: 0 auto 20px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: rgba(255, 204, 0, .12);
+    border: 1px solid rgba(255, 204, 0, .35);
+    color: #ffcc00;
+    font-size: 32px;
+}
+
+.ultron-adblock-card h2 {
+    font-size: 23px;
+    font-weight: 700;
+    color: #ffcc00;
+    margin-bottom: 12px;
+}
+
+.ultron-adblock-card p {
+    color: #cbd5e1;
+    font-size: 14px;
+    line-height: 1.8;
+    margin-bottom: 15px;
+}
+
+.ultron-adblock-note {
+    padding: 12px;
+    border-radius: 10px;
+    background: rgba(255,255,255,.05);
+    color: #94a3b8;
+    font-size: 12px;
+    margin: 18px 0;
+}
+
+#ultronAdblockRetry {
+    width: 100%;
+    padding: 14px 18px;
+    border: none;
+    border-radius: 11px;
+    background: #ffcc00;
+    color: #111827;
+    font-size: 15px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: .2s;
+}
+
+#ultronAdblockRetry:hover {
+    background: #f59e0b;
+    transform: translateY(-2px);
+}
+
+#ultronAdblockStatus {
+    display: block;
+    min-height: 20px;
+    margin-top: 13px;
+    font-size: 12px;
+    color: #fbbf24;
+}
+
+@media(max-width:480px) {
+    .ultron-adblock-card {
+        padding: 25px 19px;
+    }
+
+    .ultron-adblock-card h2 {
+        font-size: 21px;
+    }
+}
+</style>
+
+<!-- ANTI-ADBLOCK MESSAGE -->
+<div id="ultronAdblockOverlay" aria-hidden="true">
+    <div class="ultron-adblock-card">
+
+        <div class="ultron-adblock-icon">
+            <i class="fas fa-shield-alt"></i>
+        </div>
+
+        <h2>Ad Blocker Detected!</h2>
+
+        <p>
+            We noticed that an ad blocker or content-blocking
+            feature is enabled.
+        </p>
+
+        <div class="ultron-adblock-note">
+            Please disable your ad blocker for this website
+            and then click the button below to check again.
+            Your channels will become available when the
+            check passes.
+        </div>
+
+        <button id="ultronAdblockRetry" type="button">
+            <i class="fas fa-sync-alt"></i>
+            &nbsp; Check Again
+        </button>
+
+        <span id="ultronAdblockStatus" aria-live="polite"></span>
+
+    </div>
+</div>
+
+<script>
+(function () {
+    "use strict";
+
+    const overlay = document.getElementById("ultronAdblockOverlay");
+    const retryButton = document.getElementById("ultronAdblockRetry");
+    const status = document.getElementById("ultronAdblockStatus");
+
+    window.__ultronAdblockVerified = false;
+    window.__ultronPendingChannel = null;
+
+    window.__ultronDetectAdBlocker = function () {
+        // Multiple failed ad-network hosts indicate that network blocking is active.
+        // A one-time automatic reload in openPlayer refreshes this signal if Shields
+        // were disabled after the page had already loaded.
+
+        if (window.__ultronBlockedAdHosts && window.__ultronBlockedAdHosts.size >= 4) return true;
+
+        // Cosmetic-filter check for blockers that hide ad placeholders.
+        const bait = document.createElement("div");
+        bait.className = "adsbox ad-banner ad-placement advertisement text-ad";
+        bait.setAttribute("aria-hidden", "true");
+        // Keep display and visibility unset so content blockers can identify this bait.
+        bait.style.cssText = "position:absolute;left:-10000px;top:-10000px;width:20px;height:20px;pointer-events:none;";
+        document.body.appendChild(bait);
+
+        const style = window.getComputedStyle(bait);
+        const blocked = !document.body.contains(bait) ||
+            bait.offsetWidth === 0 ||
+            bait.offsetHeight === 0 ||
+            style.display === "none" ||
+            style.visibility === "hidden";
+
+        bait.remove();
+        return blocked;
+    };
+
+    window.__ultronShowAdblockMessage = function () {
+        overlay.classList.add("active");
+        overlay.setAttribute("aria-hidden", "false");
+        status.textContent = "Disable your ad blocker for this website, then click Check Again.";
+        document.body.style.overflow = "hidden";
+    };
+
+    function hideMessage() {
+        overlay.classList.remove("active");
+        overlay.setAttribute("aria-hidden", "true");
+        document.body.style.overflow = "";
+    }
+
+    retryButton.addEventListener("click", function () {
+        retryButton.disabled = true;
+        status.textContent = "Refreshing the browser check...";
+
+        // Remember the selected channel for this tab only. Reload the exact
+        // current URL, just as the sports player does, without adding query text.
+        const pending = window.__ultronPendingChannel;
+        const selected = pending && Array.isArray(pending[0])
+            ? pending[0][pending[1]]
+            : null;
+
+        try {
+            if (selected && selected.title) {
+                sessionStorage.setItem("ultronPendingChannelTitle", selected.title);
+            }
+        } catch (_) {}
+
+        window.location.reload();
+    });
+})();
+</script>
+
+<!-- ========================================================= -->
+<!-- END OF ULTRON ANTI-ADBLOCK ACCESS PROTECTION -->
+<!-- ========================================================= -->
 
 
 <!-- Disable DevTools + View Source Protection -->
@@ -945,7 +1359,7 @@ img {
 ::selection {
     background: transparent;
 }
-</style>
+</style> 
 
 </body>
 </html>
